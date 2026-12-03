@@ -25,6 +25,7 @@ def call_gemini(
     temperature: float = 0.9,
     max_tokens: int = 1024,
     timeout_s: float = 30.0,
+    max_retries: int = 4,
 ) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     payload = {
@@ -34,14 +35,22 @@ def call_gemini(
             "maxOutputTokens": max_tokens,
         },
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < max_retries:
+                time.sleep(min(30.0, 5.0 * (attempt + 1)))
+                continue
+            raise
     candidates = data.get("candidates") or []
     if not candidates:
         return ""
@@ -58,10 +67,27 @@ def format_prompt(task: Task) -> str:
     )
 
 
+def load_dotenv(env_path: Path) -> None:
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
 def main() -> int:
     base = Path(__file__).resolve().parent
+    load_dotenv(base.parent / ".env")
+    default_model = os.environ.get("MODEL_NAME", "gemini-2.5-flash-lite")
+
     parser = argparse.ArgumentParser(description="Generate and filter LAB 19 dataset with Gemini.")
-    parser.add_argument("--model", default="gemini-2.5-flash-lite", help="Gemini model ID")
+    parser.add_argument("--model", default=default_model, help="Gemini model ID")
     parser.add_argument("--seeds", nargs="+", type=int, default=[1, 2], help="Task seeds")
     parser.add_argument("--k", type=int, default=4, help="Rollouts per task")
     parser.add_argument("--temperature", type=float, default=0.9, help="Sampling temperature")
@@ -70,9 +96,9 @@ def main() -> int:
     parser.add_argument("--rejected", type=Path, default=base / "dataset_rejected.jsonl")
     args = parser.parse_args()
 
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or os.environ.get("API_KEY")
     if not api_key:
-        print("Error: GEMINI_API_KEY or GOOGLE_API_KEY environment variable is not set.", file=sys.stderr)
+        print("Error: GEMINI_API_KEY, GOOGLE_API_KEY, or API_KEY environment variable is not set.", file=sys.stderr)
         return 1
 
     tasks: list[Task] = []
